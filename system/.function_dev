@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+
+# devrefresh — iterate all git repos under ~/dev (or arg), pull + dm --force each.
+# Usage: devrefresh [dev_dir]
+#   dev_dir defaults to ~/dev
+#   Runs per repo:
+#     - git co <default_branch>  (auto-detect main/master)
+#     - git p                    (pull + submodule update)
+#     - git dm --force           (prune gone branches with unique-commit guard)
+#   Logs: repo, pull status, branches that couldn't be deleted
+
+devrefresh() {
+    local dev_dir="${1:-$HOME/dev}"
+    [ -d "$dev_dir" ] || { echo "devrefresh: not a directory: $dev_dir" >&2; return 1; }
+
+    local repo default_branch pull_out dm_out skipped=0 processed=0
+
+    for repo in "$dev_dir"/*/; do
+        [ -d "$repo/.git" ] || continue
+        repo="${repo%/}"
+        local name="${repo##*/}"
+
+        printf '\n\033[1;36m=== %s ===\033[0m\n' "$name"
+        pushd "$repo" >/dev/null || { echo "  cd failed"; continue; }
+
+        # skip repos with no commits yet (fresh init, no origin)
+        if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+            printf '  \033[33mskipped (no commits)\033[0m\n'
+            popd >/dev/null
+            continue
+        fi
+
+        # 1) determine default branch (upstream HEAD → main → master → current)
+        default_branch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's!^origin/!!')
+        [ -n "$default_branch" ] || default_branch=main
+        git rev-parse --verify -q "refs/heads/$default_branch" >/dev/null || default_branch=master
+        git rev-parse --verify -q "refs/heads/$default_branch" >/dev/null || default_branch=$(git rev-parse --abbrev-ref HEAD)
+
+        # 2) checkout default branch (skip if already on it or if dirty)
+        local cur_branch
+        cur_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+        if [ "$cur_branch" != "$default_branch" ]; then
+            if git diff-index --quiet HEAD -- 2>/dev/null; then
+                printf '  \033[33mco %s\033[0m\n' "$default_branch"
+                git checkout "$default_branch" 2>&1 | sed 's/^/  /' || echo "  checkout failed"
+            else
+                printf '  \033[31mskip co (dirty worktree)\033[0m\n'
+            fi
+        else
+            printf '  \033[32malready on %s\033[0m\n' "$default_branch"
+        fi
+
+        # 3) pull + submodule update
+        printf '  \033[33mpull\033[0m\n'
+        pull_out=$(git p 2>&1)
+        printf '%s\n' "$pull_out" | sed 's/^/    /'
+
+        # 4) dm --force, capture branches it couldn't delete
+        printf '  \033[33mdm --force\033[0m\n'
+        dm_out=$(git dm --force 2>&1); dm_status=$?
+        printf '%s\n' "$dm_out" | sed 's/^/    /'
+        if [ $dm_status -ne 0 ]; then
+            printf '  \033[31m✗ dm failed (fetch error or blocked branch)\033[0m\n'
+            ((skipped++))
+        else
+            # Extract branch names from "not deleting under --force" lines for summary
+            local couldnt
+            couldnt=$(printf '%s\n' "$dm_out" | grep 'not deleting under --force' | sed 's/.*dm: \([^ ]*\) has.*/\1/' | paste -sd ', ' -)
+            if [ -n "$couldnt" ]; then
+                printf '  \033[31m✗ blocked: %s\033[0m\n' "$couldnt"
+                ((skipped++))
+            else
+                printf '  \033[32m✓ all gone branches pruned\033[0m\n'
+            fi
+        fi
+
+        popd >/dev/null
+        ((processed++))
+    done
+
+    printf '\n\033[1mdevrefresh: processed %d repos, %d with blocked branches\033[0m\n' "$processed" "$skipped"
+}
